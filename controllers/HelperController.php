@@ -100,7 +100,24 @@ class HelperController extends Controller
                 - Stundenausmaß aus dem Vorjahr übernehmen (Info mehr/weniger Stunden)
             */
 
-            // Fächerkombinationen in temporärer Tabelle erstellen
+           $this->ProcessToNextYearMoveCurrentTeacherAndSubjectCombination();
+
+            $transaction->commit();
+        } catch(Exception $e){
+            Yii::error($e->getMessage() . " (Line: " . $e->getLine() . ")", "BN");
+            echo "<br /><b>FEHLER: Rollback wird vorgenommen!</b>";
+            $transaction->rollBack();
+        }
+    }
+
+
+    /**
+     * ProcessToNextYearMoveCurrentTeacherAndSubjectCombination
+     *
+     * @return void
+     */
+    private function ProcessToNextYearMoveCurrentTeacherAndSubjectCombination(){
+         // Fächerkombinationen in temporärer Tabelle erstellen
                 Yii::$app->db->createCommand("DELETE from temp_subjectPerYear;")->execute();
                 echo "<br /> - alte Klassen/Fächer Kombination wurde aus der DB entfernt";
 
@@ -189,13 +206,13 @@ class HelperController extends Controller
                 Yii::$app->db->createCommand("DELETE class_subject from class_subject 
                     JOIN school_class on class_subject.class = school_class.id 
                     WHERE  
-                        (class_subject.class not in (select id from school_class where department='TEMP'))
+                        (class_subject.class not in (select id from school_class where department='TEMP' OR class like '1%'))
                         AND concat(LEFT(class, 1), 'x', SUBSTRING(class,3), subject) NOT IN (SELECT concat(temp_subjectPerYear.class, temp_subjectPerYear.subject) FROM temp_subjectPerYear);")->execute();
 
 
             // Fächer hinzufügen, die im neuen Schuljahr HINZUKOMMEN
                 Yii::$app->db->createCommand("INSERT INTO `class_subject` (`id`, `class`, `subject`, `group`, `hours`, `teacher`, `classroom`, `updated_at`, `created_at`) 
-                                    SELECT concat(RIGHT(UNIX_TIMESTAMP(),5), school_class.id, temp_subjectPerYear.subject), 
+                                    SELECT concat(RIGHT(UNIX_TIMESTAMP(),5), '" . uniqid() . "', school_class.id, temp_subjectPerYear.subject), 
                                             school_class.id, 
                                             temp_subjectPerYear.subject, 
                                             '', 
@@ -209,15 +226,60 @@ class HelperController extends Controller
                                         WHERE
                                             concat(temp_subjectPerYear.class, temp_subjectPerYear.subject) not IN (select concat(LEFT(class, 1), 'x', SUBSTRING(class,3), subject)  FROM class_subject);")->execute();
 
-                // Update Stundenausmaß (Input aus dem Vorjahr)
-                $this->actionUpdateHours();
+            
+                echo "<br /> - neue Fächer in höhreren Klassen hinzugefügt.";
 
-            $transaction->commit();
-        } catch(Exception $e){
-            Yii::error($e->getMessage() . " (Line: " . $e->getLine() . ")", "BN");
-            echo "<br /><b>FEHLER: Rollback wird vorgenommen!</b>";
-            $transaction->rollBack();
-        }
+                
+                // Prüfen ob Zusatzlehrer benötigt werden (Mehrstunden / Klassenteilungen)
+                // Bsp: Klassenteilung in der 1. Klasse (Bsp: Englisch)
+
+                // t3 ... Anzahl der Lehrer im Unterrichtsfach
+                /*
+                $arrMultipleTeachers = Yii::$app->db->createCommand("SELECT *
+                                                                        FROM temp_subjectPerYear
+                                                                        WHERE t3 > 1")->queryAll();
+
+                foreach($arrMultipleTeachers as $itemMultiTeacher){
+
+                    $buchstaben = ["A", "B", "C"];
+
+                    foreach ($buchstaben as $buchstabe) {
+                        $currentClass = str_replace("x", $buchstabe, $itemMultiTeacher['class']);                        
+                        
+                        $cnt = Yii::$app->db->createCommand('SELECT COUNT(id) FROM class_subject 
+                                                                            WHERE subject = "'.$itemMultiTeacher['subject'].'"
+                                                                            AND class = "'.$currentClass.'";')->queryScalar();
+
+                        if($cnt > 1){
+                            for($i = $cnt; $i <= $itemMultiTeacher['t3']; $i++){
+                                Yii::$app->db->createCommand("INSERT INTO `class_subject` 
+                                            (`id`, `class`, `subject`, `group`, `hours`, `teacher`, `classroom`, `updated_at`, `created_at`) 
+                                            SELECT concat(RIGHT(UNIX_TIMESTAMP(),5), '".uniqid()."' , school_class.id, temp_subjectPerYear.subject), 
+                                                    school_class.id, 
+                                                    temp_subjectPerYear.subject, 
+                                                    '', 
+                                                    0, 
+                                                    '?', 
+                                                    '',
+                                                    UNIX_TIMESTAMP(), 
+                                                    UNIX_TIMESTAMP()  
+                                                FROM temp_subjectPerYear
+                                                JOIN school_class ON (concat(left(temp_subjectPerYear.class,1) ,SUBSTRING(temp_subjectPerYear.class,3)) = concat(LEFT(school_class.id, 1),SUBSTRING(school_class.id,3)))
+                                                WHERE temp_subjectPerYear.subject = '".$itemMultiTeacher['subject']."'
+                                                AND temp_subjectPerYear.class = '".$itemMultiTeacher['class']."'
+                                            ")->execute();
+                            }
+                        }
+                    }                    
+                }
+
+                */
+
+                
+                $this->SetNumberOfTeachers();
+
+                // Update Stundenausmaß (Input aus dem Vorjahr)
+                //$this->actionUpdateHours();
     }
 
     public function actionUpdateHours(){
@@ -272,8 +334,77 @@ class HelperController extends Controller
         }
     }
 
-    private function MoveClass(){
+    private function SetNumberOfTeachers(){
+        /*
+            1. Anzahl der Fächer suchen, die mehrere Lehrer haben
+            2. Prüfen ob es in diesem FAch schon genügend einträge gibt
+            3.1 korrekte Anzahl -> nichts machen
+            3.2 zu wenige -> Platzhalter hinzufügen
+            3.3 zu viele -> negativstunden angeben
+        */
 
+        $arrMultipleTeachers =  Yii::$app->db->createCommand("SELECT *
+                                                                        FROM temp_subjectPerYear
+                                                                        WHERE t3 > 1")->queryAll();
+
+        foreach($arrMultipleTeachers as $itemMultiTeacher){
+            // check current number of items for class and subject
+            $klassenzug = ["A", "B", "C"];
+
+            foreach ($klassenzug as $itemKlassenzug) {
+                $currentClass = str_replace("x", $itemKlassenzug, $itemMultiTeacher['class']);   
+                
+                $currentEntries = Yii::$app->db->createCommand("SELECT count(*)
+                                                                FROM class_subject 
+                                                                WHERE `subject` = '" . $itemMultiTeacher['subject'] . "' 
+                                                                AND `class` ='" . $currentClass . "';")->queryScalar();
+
+                //echo "<br />Anzahl für " . $currentClass . " - " . $itemMultiTeacher['subject'] . " : " . $currentEntries;
+
+                if($currentEntries > 0){
+                    // only proceed if an entry exists
+                    if($currentEntries < $itemMultiTeacher['t3']){
+                        //echo "zu wenige einträge " . $currentEntries . " zu " . $itemMultiTeacher['t3'];
+                        for($i = $currentEntries; $i < $itemMultiTeacher['t3']; $i++){
+                            $addEntriesQuery = "INSERT INTO `class_subject` (`id`, `class`, `subject`, `group`, `hours`, `teacher`, `classroom`, `updated_at`, `created_at`) 
+                                                VALUES
+                                                ('" . uniqid() . "-" . $i . "', 
+                                                        '" . $currentClass . "',  
+                                                        '" . $itemMultiTeacher['subject'] . "', 
+                                                        '', 
+                                                        0, 
+                                                        '?', 
+                                                        '',
+                                                        UNIX_TIMESTAMP(), 
+                                                        UNIX_TIMESTAMP());";
+
+                            //echo "<br />" . $addEntriesQuery;
+
+                            Yii::$app->db->createCommand($addEntriesQuery)->execute();
+                        }
+                    } else if($currentEntries > $itemMultiTeacher['t3']){
+                        for($i = $currentEntries; $i > $itemMultiTeacher['t3']; $i--){
+                            $addEntriesQuery = "INSERT INTO `class_subject` (`id`, `class`, `subject`, `group`, `hours`, `teacher`, `classroom`, `updated_at`, `created_at`) 
+                                                VALUES
+                                                ('" . uniqid() . "-" . $i . "', 
+                                                        '" . $currentClass . "',  
+                                                        '" . $itemMultiTeacher['subject'] . "', 
+                                                        '', 
+                                                        -1, 
+                                                        '?', 
+                                                        '',
+                                                        UNIX_TIMESTAMP(), 
+                                                        UNIX_TIMESTAMP());";
+
+                            //echo "<br />" . $addEntriesQuery;
+
+                            Yii::$app->db->createCommand($addEntriesQuery)->execute();
+                        }
+                    }
+
+                }
+            }
+        }
+        echo "<br /> - geänderte Anzahl der Lehrer aus dem Vorjahr eintragen.";
     }
-
 }
